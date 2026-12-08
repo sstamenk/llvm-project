@@ -409,20 +409,56 @@ bool AMDGPUDAGToDAGISel::readFirstLaneOfUniformVMEMLoad(SDNode *N) {
     return false;
   SDValue Val(N, 0);
   EVT VT = Val.getValueType();
-  if (VT != MVT::i32 || Val.use_empty())
+  if (VT != MVT::i32)
     return false;
   const auto &TLI = *static_cast<const SITargetLowering *>(getTargetLowering());
   if (TLI.isUniformLoad(Load))
+    return false;
+
+  // Only users that are selected as scalar instructions gain from the SGPR:
+  // uniform integer operations. Stores, floating point operations and
+  // divergent users take the value from the VGPR.
+  SmallVector<SDUse *, 4> ScalarUses;
+  for (SDUse &Use : N->uses()) {
+    if (Use.getResNo() != 0)
+      continue;
+    SDNode *User = Use.getUser();
+    if (User->isDivergent() || User->isMachineOpcode() ||
+        User->getNumValues() != 1 || !User->getValueType(0).isScalarInteger())
+      continue;
+    switch (User->getOpcode()) {
+    case ISD::ADD:
+    case ISD::SUB:
+    case ISD::MUL:
+    case ISD::SHL:
+    case ISD::SRL:
+    case ISD::SRA:
+    case ISD::AND:
+    case ISD::OR:
+    case ISD::XOR:
+    case ISD::SIGN_EXTEND:
+    case ISD::ZERO_EXTEND:
+    case ISD::ANY_EXTEND:
+      ScalarUses.push_back(&Use);
+      break;
+    default:
+      break;
+    }
+  }
+  if (ScalarUses.empty())
     return false;
 
   SDLoc DL(N);
   SDValue ID = CurDAG->getTargetConstant(
       Intrinsic::amdgcn_readfirstlane, DL,
       TLI.getPointerTy(CurDAG->getDataLayout(), 0));
-  SDValue RFL = CurDAG->getNode(ISD::INTRINSIC_WO_CHAIN, DL, VT, ID,
-                                CurDAG->getUNDEF(VT));
-  CurDAG->ReplaceAllUsesOfValueWith(Val, RFL);
-  CurDAG->UpdateNodeOperands(RFL.getNode(), ID, Val);
+  SDValue RFL = CurDAG->getNode(ISD::INTRINSIC_WO_CHAIN, DL, VT, ID, Val);
+  for (SDUse *Use : ScalarUses) {
+    SDNode *User = Use->getUser();
+    SmallVector<SDValue, 4> Ops(User->op_values());
+    Ops[Use->getOperandNo()] = RFL;
+    CurDAG->UpdateNodeOperands(User, Ops);
+  }
   return true;
 }
 

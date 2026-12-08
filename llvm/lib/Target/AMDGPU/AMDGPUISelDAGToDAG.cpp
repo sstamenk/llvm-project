@@ -391,6 +391,41 @@ bool AMDGPUDAGToDAGISel::widenRegionLoad16(SDNode *N) const {
   return true;
 }
 
+static cl::opt<bool> ReadFirstLaneUniformVMEMLoads(
+    "amdgpu-readfirstlane-uniform-vmem-loads", cl::Hidden, cl::init(true),
+    cl::desc("Read the first lane of uniform global loads that cannot be "
+             "scalar loads, so that their result is in an SGPR"));
+
+// A uniform load from global memory that cannot be a scalar load (the memory
+// may have been clobbered) is selected as a VMEM load and leaves its uniform
+// result in a VGPR. Read the first lane, so that users which need an SGPR do
+// not have to recover the uniformity later.
+bool AMDGPUDAGToDAGISel::readFirstLaneOfUniformVMEMLoad(SDNode *N) {
+  if (!ReadFirstLaneUniformVMEMLoads)
+    return false;
+  auto *Load = dyn_cast<LoadSDNode>(N);
+  if (!Load || Load->isDivergent() ||
+      Load->getAddressSpace() != AMDGPUAS::GLOBAL_ADDRESS)
+    return false;
+  SDValue Val(N, 0);
+  EVT VT = Val.getValueType();
+  if (VT != MVT::i32 || Val.use_empty())
+    return false;
+  const auto &TLI = *static_cast<const SITargetLowering *>(getTargetLowering());
+  if (TLI.isUniformLoad(Load))
+    return false;
+
+  SDLoc DL(N);
+  SDValue ID = CurDAG->getTargetConstant(
+      Intrinsic::amdgcn_readfirstlane, DL,
+      TLI.getPointerTy(CurDAG->getDataLayout(), 0));
+  SDValue RFL = CurDAG->getNode(ISD::INTRINSIC_WO_CHAIN, DL, VT, ID,
+                                CurDAG->getUNDEF(VT));
+  CurDAG->ReplaceAllUsesOfValueWith(Val, RFL);
+  CurDAG->UpdateNodeOperands(RFL.getNode(), ID, Val);
+  return true;
+}
+
 void AMDGPUDAGToDAGISel::PreprocessISelDAG() {
   SelectionDAG::allnodes_iterator Position = CurDAG->allnodes_end();
 
@@ -410,6 +445,7 @@ void AMDGPUDAGToDAGISel::PreprocessISelDAG() {
     case ISD::ATOMIC_LOAD:
       if (Subtarget->useRealTrue16Insts())
         MadeChange |= widenRegionLoad16(N);
+      MadeChange |= readFirstLaneOfUniformVMEMLoad(N);
       break;
     default:
       break;

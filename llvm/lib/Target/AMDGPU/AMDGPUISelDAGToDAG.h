@@ -65,6 +65,7 @@ public:
   bool matchLoadD16FromBuildVector(SDNode *N) const;
   bool widenRegionLoad16(SDNode *N) const;
   void PreprocessISelDAG() override;
+  bool readFirstLaneOfUniformVMEMLoad(SDNode *N);
   void Select(SDNode *N) override;
   void PostprocessISelDAG() override;
   bool SelectInlineAsmMemoryOperand(const SDValue &Op,

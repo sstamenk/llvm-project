@@ -409,6 +409,7 @@ public:
   PreheaderFlushFlags isPreheaderToFlush(MachineBasicBlock &MBB,
                                          const WaitcntBrackets &ScoreBrackets);
   bool isVMEMOrFlatVMEM(const MachineInstr &MI) const;
+  bool isWaterfallLoopWithFlushedPreheader(const MachineBasicBlock &MBB) const;
   bool isDSRead(const MachineInstr &MI) const;
   bool mayStoreIncrementingDSCNT(const MachineInstr &MI) const;
   bool run();
@@ -2621,7 +2622,8 @@ bool SIInsertWaitcnts::generateWaitcntInstBefore(
               ScoreBrackets.hasDifferentVGPRPendingEvents(
                   Reg, AMDGPU::getSimplifiedVMEMEventsFor(MI, TII)) ||
               ScoreBrackets.hasPointSamplePendingVmemTypes(MI, Reg) ||
-              !ST.hasVmemWriteVgprInOrder()) {
+              (!ST.hasVmemWriteVgprInOrder() &&
+               !isWaterfallLoopWithFlushedPreheader(*MI.getParent()))) {
             ScoreBrackets.determineWaitForPhysReg(AMDGPU::LOAD_CNT, Reg, Wait,
                                                   MI);
             ScoreBrackets.determineWaitForPhysReg(AMDGPU::SAMPLE_CNT, Reg, Wait,
@@ -3370,6 +3372,49 @@ SIInsertWaitcnts::isPreheaderToFlush(MachineBasicBlock &MBB,
   return PreheaderFlushFlags();
 }
 
+// Return true if \p MBB is the single block of a waterfall loop whose preheader
+// gets its VMEM counters flushed.
+//
+// Every trip of a waterfall loop runs with an EXEC mask that is disjoint from
+// the masks of all earlier trips: the lanes selected by the V_CMPX compares are
+// removed from the remaining lanes by S_ANDN2_WREXEC at the end of the trip. A
+// VMEM load in the loop therefore never writes a lane of its destination
+// register that a load of an earlier trip still has to write, even on targets
+// where VMEM loads can write their VGPR results out of order.
+bool SIInsertWaitcnts::isWaterfallLoopWithFlushedPreheader(
+    const MachineBasicBlock &MBB) const {
+  MachineLoop *Loop = MLI.getLoopFor(&MBB);
+  if (!Loop || Loop->getNumBlocks() != 1)
+    return false;
+  // isPreheaderToFlush() only flushes a preheader that falls into the loop.
+  MachineBasicBlock *Preheader = Loop->getLoopPreheader();
+  if (!Preheader || Preheader->getSingleSuccessor() != &MBB)
+    return false;
+
+  auto Term = MBB.getLastNonDebugInstr();
+  if (Term == MBB.end() || Term->getOpcode() != AMDGPU::S_CBRANCH_EXECNZ ||
+      Term->getOperand(0).getMBB() != &MBB)
+    return false;
+
+  bool HasWrExec = false;
+  for (const MachineInstr &MI : MBB) {
+    if (!MI.modifiesRegister(AMDGPU::EXEC, &TRI))
+      continue;
+    switch (MI.getOpcode()) {
+    case AMDGPU::S_ANDN2_WREXEC_B32:
+    case AMDGPU::S_ANDN2_WREXEC_B64:
+      HasWrExec = true;
+      break;
+    default:
+      // Anything but a compare that narrows EXEC could add lanes back.
+      if (!TII.isVALU(MI, /*AllowLDSDMA=*/false) || !MI.isCompare())
+        return false;
+      break;
+    }
+  }
+  return HasWrExec;
+}
+
 bool SIInsertWaitcnts::isVMEMOrFlatVMEM(const MachineInstr &MI) const {
   if (SIInstrInfo::isFLAT(MI))
     return TII.mayAccessVMEMThroughFlat(MI);
@@ -3548,6 +3593,13 @@ SIInsertWaitcnts::getPreheaderFlushFlags(MachineLoop *ML,
       }
     }
   }
+
+  // A VMEM load in a waterfall loop does not have to wait for the loads of
+  // earlier trips (see isWaterfallLoopWithFlushedPreheader). That only holds
+  // if nothing that was issued before the loop is still pending.
+  if (HasVMemLoad && !ST.hasVmemWriteVgprInOrder() &&
+      isWaterfallLoopWithFlushedPreheader(*ML->getHeader()))
+    Flags.FlushVmCnt = true;
 
   // VMEM flush decision
   if (!VMemInvalidated && UsesVgprVMEMLoadedOutside &&

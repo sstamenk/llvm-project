@@ -346,17 +346,8 @@ public:
 
 // Flags indicating which counters should be flushed in a loop preheader.
 struct PreheaderFlushFlags {
-  // The VMEM load counters to flush, as a mask of 1 << InstCounterType.
-  unsigned FlushVmCnt = 0;
+  bool FlushVmCnt = false;
   bool FlushDsCnt = false;
-
-  static constexpr unsigned AllVmCnt = (1u << AMDGPU::LOAD_CNT) |
-                                       (1u << AMDGPU::SAMPLE_CNT) |
-                                       (1u << AMDGPU::BVH_CNT);
-
-  bool flushes(AMDGPU::InstCounterType T) const {
-    return FlushVmCnt & (1u << T);
-  }
 };
 
 class SIInsertWaitcnts {
@@ -370,6 +361,8 @@ class SIInsertWaitcnts {
   struct BlockInfo {
     std::unique_ptr<WaitcntBrackets> Incoming;
     bool Dirty = true;
+    // VMEM load counters whose writes are disjoint across waterfall trips.
+    unsigned WaterfallCounters = 0;
     BlockInfo() = default;
     BlockInfo(BlockInfo &&) = default;
     BlockInfo &operator=(BlockInfo &&) = default;
@@ -417,8 +410,8 @@ public:
                                              const WaitcntBrackets &Brackets);
   PreheaderFlushFlags isPreheaderToFlush(MachineBasicBlock &MBB,
                                          const WaitcntBrackets &ScoreBrackets);
+  unsigned getWaterfallCounters(const MachineBasicBlock &MBB) const;
   bool isVMEMOrFlatVMEM(const MachineInstr &MI) const;
-  bool isWaterfallLoopWithFlushedPreheader(const MachineBasicBlock &MBB) const;
   bool isDSRead(const MachineInstr &MI) const;
   bool mayStoreIncrementingDSCNT(const MachineInstr &MI) const;
   bool run();
@@ -2425,7 +2418,7 @@ bool WaitcntGeneratorGFX12Plus::createNewWaitcnt(
 ///  and if so what the value of each counter is.
 ///  The "score bracket" is bound by the lower bound and upper bound
 ///  scores (*_score_LB and *_score_ub respectively).
-///  FlushFlags.FlushVmCnt names the VMEM load counters to flush here.
+///  If FlushFlags.FlushVmCnt is true, we want to flush the vmcnt counter here.
 ///  If FlushFlags.FlushDsCnt is true, we want to flush the dscnt counter here
 ///  (GFX12+ only, where DS_CNT is a separate counter).
 bool SIInsertWaitcnts::generateWaitcntInstBefore(
@@ -2632,7 +2625,8 @@ bool SIInsertWaitcnts::generateWaitcntInstBefore(
                   Reg, AMDGPU::getSimplifiedVMEMEventsFor(MI, TII)) ||
               ScoreBrackets.hasPointSamplePendingVmemTypes(MI, Reg) ||
               (!ST.hasVmemWriteVgprInOrder() &&
-               !isWaterfallLoopWithFlushedPreheader(*MI.getParent()))) {
+               (!MI.mayLoad() ||
+                !BlockInfos.find(MI.getParent())->second.WaterfallCounters))) {
             ScoreBrackets.determineWaitForPhysReg(AMDGPU::LOAD_CNT, Reg, Wait,
                                                   MI);
             ScoreBrackets.determineWaitForPhysReg(AMDGPU::SAMPLE_CNT, Reg, Wait,
@@ -2719,9 +2713,9 @@ bool SIInsertWaitcnts::generateWaitcntInstBefore(
     Wait.set(T, 0);
   }
 
-  for (AMDGPU::InstCounterType T :
-       {AMDGPU::LOAD_CNT, AMDGPU::SAMPLE_CNT, AMDGPU::BVH_CNT}) {
-    if (FlushFlags.flushes(T))
+  if (FlushFlags.FlushVmCnt) {
+    for (AMDGPU::InstCounterType T :
+         {AMDGPU::LOAD_CNT, AMDGPU::SAMPLE_CNT, AMDGPU::BVH_CNT})
       Wait.set(T, 0);
   }
 
@@ -3296,10 +3290,13 @@ bool SIInsertWaitcnts::insertWaitcntInBlock(MachineFunction &MF,
   AMDGPU::Waitcnt Wait;
   if (Block.getFirstTerminator() == Block.end()) {
     PreheaderFlushFlags FlushFlags = isPreheaderToFlush(Block, ScoreBrackets);
-    for (AMDGPU::InstCounterType T :
-         {AMDGPU::LOAD_CNT, AMDGPU::SAMPLE_CNT, AMDGPU::BVH_CNT}) {
-      if (FlushFlags.flushes(T) && ScoreBrackets.hasPendingEvent(T))
-        Wait.set(T, 0);
+    if (FlushFlags.FlushVmCnt) {
+      if (ScoreBrackets.hasPendingEvent(AMDGPU::LOAD_CNT))
+        Wait.set(AMDGPU::LOAD_CNT, 0);
+      if (ScoreBrackets.hasPendingEvent(AMDGPU::SAMPLE_CNT))
+        Wait.set(AMDGPU::SAMPLE_CNT, 0);
+      if (ScoreBrackets.hasPendingEvent(AMDGPU::BVH_CNT))
+        Wait.set(AMDGPU::BVH_CNT, 0);
     }
     if (FlushFlags.FlushDsCnt && ScoreBrackets.hasPendingEvent(AMDGPU::DS_CNT))
       Wait.set(AMDGPU::DS_CNT, 0);
@@ -3378,60 +3375,72 @@ SIInsertWaitcnts::isPreheaderToFlush(MachineBasicBlock &MBB,
   return PreheaderFlushFlags();
 }
 
-// Return true if \p MBB is the single block of a waterfall loop whose preheader
-// gets its VMEM counters flushed.
-//
-// Every trip of a waterfall loop runs with an EXEC mask that is disjoint from
-// the masks of all earlier trips: the lanes selected by the V_CMPX compares are
-// removed from the remaining lanes by S_ANDN2_WREXEC at the end of the trip. A
-// VMEM load in the loop therefore never writes a lane of its destination
-// register that a load of an earlier trip still has to write, even on targets
-// where VMEM loads can write their VGPR results out of order. Two loads of the
-// same trip do run with the same mask, so the loop must not write a register
-// with more than one of them.
-bool SIInsertWaitcnts::isWaterfallLoopWithFlushedPreheader(
-    const MachineBasicBlock &MBB) const {
+// Each trip of a waterfall executes its loads for a disjoint set of lanes.
+// The matching S_ANDN2_WREXEC removes those lanes from the remaining mask
+// and writes it back to both the same SGPR and EXEC for the next trip.
+unsigned
+SIInsertWaitcnts::getWaterfallCounters(const MachineBasicBlock &MBB) const {
   MachineLoop *Loop = MLI.getLoopFor(&MBB);
-  if (!Loop || Loop->getNumBlocks() != 1)
-    return false;
-  // isPreheaderToFlush() only flushes a preheader that falls into the loop.
-  MachineBasicBlock *Preheader = Loop->getLoopPreheader();
-  if (!Preheader || Preheader->getSingleSuccessor() != &MBB)
-    return false;
+  if (!Loop || Loop->getNumBlocks() != 1 || !Loop->getLoopPreheader())
+    return 0;
 
   auto Term = MBB.getLastNonDebugInstr();
   if (Term == MBB.end() || Term->getOpcode() != AMDGPU::S_CBRANCH_EXECNZ ||
       Term->getOperand(0).getMBB() != &MBB)
-    return false;
+    return 0;
 
-  bool HasWrExec = false;
-  DenseSet<MCRegUnit> VgprDefVMEM;
+  const unsigned UpdateOpc =
+      ST.isWave32() ? AMDGPU::S_ANDN2_WREXEC_B32 : AMDGPU::S_ANDN2_WREXEC_B64;
+  const MachineInstr *Update = nullptr;
+  bool Narrowed = false;
+  unsigned Counters = 0;
+  DenseSet<MCRegUnit> Defs;
   for (const MachineInstr &MI : MBB) {
-    if (SIInstrInfo::isVMEM(MI) && MI.mayLoad()) {
-      for (const MachineOperand &Op : MI.all_defs()) {
-        if (!TRI.isVectorRegister(MRI, Op.getReg()))
-          continue;
-        for (MCRegUnit RU : TRI.regunits(Op.getReg().asMCReg())) {
-          if (!VgprDefVMEM.insert(RU).second)
-            return false;
-        }
+    if (MI.isDebugInstr())
+      continue;
+    if (MI.isInlineAsm() || MI.isBundled() ||
+        (MI.isTerminator() && &MI != &*Term))
+      return 0;
+    if (MI.modifiesRegister(AMDGPU::EXEC, &TRI)) {
+      if (Update)
+        return 0;
+      if (MI.getOpcode() == UpdateOpc) {
+        if (!Counters || MI.getOperand(0).getReg() != MI.getOperand(1).getReg())
+          return 0;
+        Update = &MI;
+      } else {
+        // A later compare could remove lanes that the load already wrote.
+        if (Counters || !MI.isCompare() ||
+            !TII.isVALU(MI, /*AllowLDSDMA=*/false))
+          return 0;
+        Narrowed = true;
       }
     }
-    if (!MI.modifiesRegister(AMDGPU::EXEC, &TRI))
+
+    if (!isVMEMOrFlatVMEM(MI) || !MI.mayLoad())
       continue;
-    switch (MI.getOpcode()) {
-    case AMDGPU::S_ANDN2_WREXEC_B32:
-    case AMDGPU::S_ANDN2_WREXEC_B64:
-      HasWrExec = true;
-      break;
-    default:
-      // Anything but a compare that narrows EXEC could add lanes back.
-      if (!TII.isVALU(MI, /*AllowLDSDMA=*/false) || !MI.isCompare())
-        return false;
-      break;
+    for (const MachineOperand &Def : MI.defs()) {
+      if (!TRI.isVectorRegister(MRI, Def.getReg()))
+        continue;
+      if (!Narrowed || Update || !updateVMCntOnly(MI) || MI.mayStore())
+        return 0;
+      // Loads in the same trip execute under the same mask.
+      for (MCRegUnit RU : TRI.regunits(Def.getReg().asMCReg()))
+        if (!Defs.insert(RU).second)
+          return 0;
+      Counters |= 1u << getCounterFromEvent(
+                      AMDGPU::getSimplifiedVMEMEventsFor(MI, TII));
     }
   }
-  return HasWrExec;
+  if (!Update)
+    return 0;
+
+  Register Remaining = Update->getOperand(0).getReg();
+  for (const MachineInstr &MI : MBB)
+    if (&MI != Update && MI.modifiesRegister(Remaining, &TRI))
+      return 0;
+
+  return Counters;
 }
 
 bool SIInsertWaitcnts::isVMEMOrFlatVMEM(const MachineInstr &MI) const {
@@ -3478,24 +3487,6 @@ PreheaderFlushFlags
 SIInsertWaitcnts::getPreheaderFlushFlags(MachineLoop *ML,
                                          const WaitcntBrackets &Brackets) {
   PreheaderFlushFlags Flags;
-
-  // A VMEM load in a waterfall loop does not wait for the loads of earlier
-  // trips (see isWaterfallLoopWithFlushedPreheader). That only holds if no load
-  // of its kind that was issued before the loop is still pending. Loads of
-  // another kind into the same register keep their wait in the loop.
-  if (!ST.hasVmemWriteVgprInOrder() &&
-      isWaterfallLoopWithFlushedPreheader(*ML->getHeader())) {
-    for (const MachineInstr &MI : *ML->getHeader()) {
-      if (!updateVMCntOnly(MI) || !MI.mayLoad() ||
-          none_of(MI.all_defs(), [&](const MachineOperand &Op) {
-            return TRI.isVectorRegister(MRI, Op.getReg());
-          }))
-        continue;
-      Flags.FlushVmCnt |= 1u << getCounterFromEvent(
-                              AMDGPU::getSimplifiedVMEMEventsFor(MI, TII));
-    }
-  }
-
   bool HasVMemLoad = false;
   bool HasVMemStore = false;
   bool UsesVgprVMEMLoadedOutside = false;
@@ -3635,7 +3626,7 @@ SIInsertWaitcnts::getPreheaderFlushFlags(MachineLoop *ML,
   if (!VMemInvalidated && UsesVgprVMEMLoadedOutside &&
       ((!ST.hasVscnt() && HasVMemStore && !HasVMemLoad) ||
        (HasVMemLoad && ST.hasVmemWriteVgprInOrder())))
-    Flags.FlushVmCnt |= PreheaderFlushFlags::AllVmCnt;
+    Flags.FlushVmCnt = true;
 
   // DS flush decision:
   // Simple DS Opt: flush if loop uses DS read values from outside
@@ -3761,8 +3752,11 @@ bool SIInsertWaitcnts::run() {
 
   // Keep iterating over the blocks in reverse post order, inserting and
   // updating s_waitcnt where needed, until a fix point is reached.
-  for (auto *MBB : ReversePostOrderTraversal<MachineFunction *>(&MF))
-    BlockInfos.try_emplace(MBB);
+  for (auto *MBB : ReversePostOrderTraversal<MachineFunction *>(&MF)) {
+    auto &BI = BlockInfos.try_emplace(MBB).first->second;
+    if (!ST.hasVmemWriteVgprInOrder())
+      BI.WaterfallCounters = getWaterfallCounters(*MBB);
+  }
 
   std::unique_ptr<WaitcntBrackets> Brackets;
   bool Repeat;
@@ -3803,6 +3797,21 @@ bool SIInsertWaitcnts::run() {
         for (MachineBasicBlock *Succ : MBB->successors()) {
           auto *SuccBII = BlockInfos.find(Succ);
           BlockInfo &SuccBI = SuccBII->second;
+          // Disjointness only holds on the self-edge. A load still pending on
+          // entry may write the same lanes. Retain the normal waits in this
+          // case, even if the pending load only appears on a later visit.
+          if (Succ != MBB && SuccBI.WaterfallCounters) {
+            for (auto T :
+                 {AMDGPU::LOAD_CNT, AMDGPU::SAMPLE_CNT, AMDGPU::BVH_CNT}) {
+              if ((SuccBI.WaterfallCounters & (1u << T)) &&
+                  Brackets->hasPendingEvent(T)) {
+                SuccBI.WaterfallCounters = 0;
+                SuccBI.Dirty = true;
+                Repeat |= SuccBII <= BII;
+                break;
+              }
+            }
+          }
           if (!SuccBI.Incoming) {
             SuccBI.Dirty = true;
             if (SuccBII <= BII) {

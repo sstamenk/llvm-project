@@ -72,8 +72,8 @@ body:             |
     S_ENDPGM 0
 ...
 
-# A load into the same register is still pending when the loop is entered. It
-# is waited for once, before the loop.
+# A pending load on the incoming edge keeps the normal wait inside the loop.
+# Do not introduce a wait in the preheader, even for unrelated destinations.
 ---
 name:            waterfall_loop_pending_load_before
 tracksRegLiveness: true
@@ -88,10 +88,9 @@ body:             |
   ; CHECK-NEXT:   S_WAIT_SAMPLECNT 0
   ; CHECK-NEXT:   S_WAIT_BVHCNT 0
   ; CHECK-NEXT:   S_WAIT_KMCNT 0
-  ; CHECK-NEXT:   $vgpr5 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+  ; CHECK-NEXT:   $vgpr8 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 4, 0, implicit $exec
   ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
   ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
-  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT: bb.1:
   ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
@@ -103,6 +102,7 @@ body:             |
   ; CHECK-NEXT:   $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
   ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
   ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
   ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, killed $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
   ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
   ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
@@ -117,7 +117,7 @@ body:             |
   bb.0:
     liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7
 
-    $vgpr5 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+    $vgpr8 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 4, 0, implicit $exec
     $sgpr1 = S_MOV_B32 $exec_lo
     $sgpr2 = S_MOV_B32 $sgpr1
 
@@ -210,30 +210,33 @@ body:             |
     S_ENDPGM 0
 ...
 
-# As before, with an LDS store and a use of the loaded value in the loop. The
-# load before the loop is still waited for in the preheader.
+# A previous iteration of the outer loop can leave a load pending on entry.
+# Reconsider the inner loop even if merging the scores adds no new dependency.
 ---
-name:            waterfall_loop_pending_load_and_lds_store
+name:            nested_waterfall_loop
 tracksRegLiveness: true
 body:             |
-  ; CHECK-LABEL: name: waterfall_loop_pending_load_and_lds_store
+  ; CHECK-LABEL: name: nested_waterfall_loop
   ; CHECK: bb.0:
   ; CHECK-NEXT:   successors: %bb.1(0x80000000)
-  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr8
+  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $sgpr3
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT:   S_WAIT_LOADCNT_DSCNT .Loadcnt_0_Dscnt_0
   ; CHECK-NEXT:   S_WAIT_EXPCNT 0
   ; CHECK-NEXT:   S_WAIT_SAMPLECNT 0
   ; CHECK-NEXT:   S_WAIT_BVHCNT 0
   ; CHECK-NEXT:   S_WAIT_KMCNT 0
-  ; CHECK-NEXT:   $vgpr5 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
-  ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
-  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
-  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT: bb.1:
-  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
-  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr8
+  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
+  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $sgpr3
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
+  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   successors: %bb.2(0x40000000), %bb.3(0x40000000)
+  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr2, $sgpr3, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT:   $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
   ; CHECK-NEXT:   $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
@@ -241,29 +244,37 @@ body:             |
   ; CHECK-NEXT:   $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
   ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
   ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
-  ; CHECK-NEXT:   DS_WRITE_B32_gfx9 $vgpr4, $vgpr8, 0, 0, implicit $exec
-  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
   ; CHECK-NEXT:   S_WAIT_LOADCNT 0
-  ; CHECK-NEXT:   $vgpr9 = V_MOV_B32_e32 $vgpr5, implicit $exec
+  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, killed $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
   ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
-  ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
+  ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.2, implicit $exec
   ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT: bb.2:
-  ; CHECK-NEXT:   liveins: $sgpr1, $vgpr5
+  ; CHECK-NEXT: bb.3:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.4(0x40000000)
+  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr3, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr5
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT:   $exec_lo = S_MOV_B32 killed $sgpr1
+  ; CHECK-NEXT:   $sgpr3 = S_ADD_I32 $sgpr3, -1, implicit-def $scc
+  ; CHECK-NEXT:   S_CBRANCH_SCC1 %bb.1, implicit $scc
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.4:
+  ; CHECK-NEXT:   liveins: $vgpr5
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
   ; CHECK-NEXT:   $vgpr0 = V_MOV_B32_e32 killed $vgpr5, implicit $exec
   ; CHECK-NEXT:   S_ENDPGM 0
   bb.0:
-    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr8
+    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $sgpr3
 
-    $vgpr5 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+  bb.1:
+    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $sgpr3
+
     $sgpr1 = S_MOV_B32 $exec_lo
     $sgpr2 = S_MOV_B32 $sgpr1
 
-  bb.1:
-    successors: %bb.1(0x40000000), %bb.2(0x40000000)
-    liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr8
+  bb.2:
+    successors: %bb.2(0x40000000), %bb.3(0x40000000)
+    liveins: $sgpr1, $sgpr2, $sgpr3, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4
 
     $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
     $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
@@ -271,22 +282,26 @@ body:             |
     $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
     V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
     V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
-    DS_WRITE_B32_gfx9 $vgpr4, $vgpr8, 0, 0, implicit $exec
-    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
-    $vgpr9 = V_MOV_B32_e32 $vgpr5, implicit $exec
+    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, killed $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
     $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
-    S_CBRANCH_EXECNZ %bb.1, implicit $exec
+    S_CBRANCH_EXECNZ %bb.2, implicit $exec
 
-  bb.2:
-    liveins: $sgpr1, $vgpr5
+  bb.3:
+    successors: %bb.1(0x40000000), %bb.4(0x40000000)
+    liveins: $sgpr1, $sgpr3, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr5
 
     $exec_lo = S_MOV_B32 killed $sgpr1
+    $sgpr3 = S_ADD_I32 $sgpr3, -1, implicit-def $scc
+    S_CBRANCH_SCC1 %bb.1, implicit $scc
+
+  bb.4:
+    liveins: $vgpr5
+
     $vgpr0 = V_MOV_B32_e32 killed $vgpr5, implicit $exec
     S_ENDPGM 0
 ...
 
-# Only loads of the kind the loop issues are waited for in the preheader. The
-# sample that is pending here writes another register.
+# The pending sample writes a different register and needs no preheader wait.
 ---
 name:            waterfall_loop_pending_sample
 tracksRegLiveness: true
@@ -355,83 +370,13 @@ body:             |
     S_ENDPGM 0
 ...
 
-# The loop writes no VGPR from memory, so nothing is waited for in the
-# preheader.
+# The second load overlaps the high half of the first load in the same trip.
+# Both waits must remain.
 ---
-name:            waterfall_loop_atomic_without_result
+name:            waterfall_loop_overlapping_loads
 tracksRegLiveness: true
 body:             |
-  ; CHECK-LABEL: name: waterfall_loop_atomic_without_result
-  ; CHECK: bb.0:
-  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
-  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr8
-  ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT:   S_WAIT_LOADCNT_DSCNT .Loadcnt_0_Dscnt_0
-  ; CHECK-NEXT:   S_WAIT_EXPCNT 0
-  ; CHECK-NEXT:   S_WAIT_SAMPLECNT 0
-  ; CHECK-NEXT:   S_WAIT_BVHCNT 0
-  ; CHECK-NEXT:   S_WAIT_KMCNT 0
-  ; CHECK-NEXT:   $vgpr5 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
-  ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
-  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
-  ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT: bb.1:
-  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
-  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr8
-  ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT:   $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
-  ; CHECK-NEXT:   $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
-  ; CHECK-NEXT:   $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
-  ; CHECK-NEXT:   $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
-  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
-  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
-  ; CHECK-NEXT:   BUFFER_ATOMIC_ADD_VBUFFER_OFFEN $vgpr8, $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, implicit $exec
-  ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
-  ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
-  ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT: bb.2:
-  ; CHECK-NEXT:   liveins: $sgpr1, $vgpr5
-  ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT:   $exec_lo = S_MOV_B32 killed $sgpr1
-  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
-  ; CHECK-NEXT:   $vgpr0 = V_MOV_B32_e32 killed $vgpr5, implicit $exec
-  ; CHECK-NEXT:   S_ENDPGM 0
-  bb.0:
-    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr8
-
-    $vgpr5 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
-    $sgpr1 = S_MOV_B32 $exec_lo
-    $sgpr2 = S_MOV_B32 $sgpr1
-
-  bb.1:
-    successors: %bb.1(0x40000000), %bb.2(0x40000000)
-    liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr8
-
-    $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
-    $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
-    $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
-    $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
-    V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
-    V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
-    BUFFER_ATOMIC_ADD_VBUFFER_OFFEN $vgpr8, $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, implicit $exec
-    $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
-    S_CBRANCH_EXECNZ %bb.1, implicit $exec
-
-  bb.2:
-    liveins: $sgpr1, $vgpr5
-
-    $exec_lo = S_MOV_B32 killed $sgpr1
-    $vgpr0 = V_MOV_B32_e32 killed $vgpr5, implicit $exec
-    S_ENDPGM 0
-...
-
-# Two loads of one trip run with the same EXEC mask. The second one keeps its
-# wait, and so does the first one for the second load of the trip before.
----
-name:            waterfall_loop_two_loads_into_one_register
-tracksRegLiveness: true
-body:             |
-  ; CHECK-LABEL: name: waterfall_loop_two_loads_into_one_register
+  ; CHECK-LABEL: name: waterfall_loop_overlapping_loads
   ; CHECK: bb.0:
   ; CHECK-NEXT:   successors: %bb.1(0x80000000)
   ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4
@@ -455,18 +400,18 @@ body:             |
   ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
   ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
   ; CHECK-NEXT:   S_WAIT_LOADCNT 0
-  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+  ; CHECK-NEXT:   $vgpr10_vgpr11 = BUFFER_LOAD_DWORDX2_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
   ; CHECK-NEXT:   S_WAIT_LOADCNT 0
-  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+  ; CHECK-NEXT:   $vgpr11 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
   ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
   ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT: bb.2:
-  ; CHECK-NEXT:   liveins: $sgpr1, $vgpr5
+  ; CHECK-NEXT:   liveins: $sgpr1, $vgpr11
   ; CHECK-NEXT: {{  $}}
   ; CHECK-NEXT:   $exec_lo = S_MOV_B32 killed $sgpr1
   ; CHECK-NEXT:   S_WAIT_LOADCNT 0
-  ; CHECK-NEXT:   $vgpr0 = V_MOV_B32_e32 killed $vgpr5, implicit $exec
+  ; CHECK-NEXT:   $vgpr0 = V_MOV_B32_e32 killed $vgpr11, implicit $exec
   ; CHECK-NEXT:   S_ENDPGM 0
   bb.0:
     liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4
@@ -484,15 +429,215 @@ body:             |
     $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
     V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
     V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
-    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
-    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+    $vgpr10_vgpr11 = BUFFER_LOAD_DWORDX2_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+    $vgpr11 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
     $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
     S_CBRANCH_EXECNZ %bb.1, implicit $exec
 
   bb.2:
-    liveins: $sgpr1, $vgpr5
+    liveins: $sgpr1, $vgpr11
 
     $exec_lo = S_MOV_B32 killed $sgpr1
-    $vgpr0 = V_MOV_B32_e32 killed $vgpr5, implicit $exec
+    $vgpr0 = V_MOV_B32_e32 killed $vgpr11, implicit $exec
+    S_ENDPGM 0
+...
+
+# The second compare can leave some lanes of this load active for a later trip.
+---
+name:            load_before_final_compare
+tracksRegLiveness: true
+body:             |
+  ; CHECK-LABEL: name: load_before_final_compare
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
+  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr8, $sgpr9, $sgpr10, $sgpr11, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   S_WAIT_LOADCNT_DSCNT .Loadcnt_0_Dscnt_0
+  ; CHECK-NEXT:   S_WAIT_EXPCNT 0
+  ; CHECK-NEXT:   S_WAIT_SAMPLECNT 0
+  ; CHECK-NEXT:   S_WAIT_BVHCNT 0
+  ; CHECK-NEXT:   S_WAIT_KMCNT 0
+  ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
+  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
+  ; CHECK-NEXT:   $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
+  ; CHECK-NEXT:   $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
+  ; CHECK-NEXT:   $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
+  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
+  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
+  ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   liveins: $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $exec_lo = S_MOV_B32 killed $sgpr1
+  ; CHECK-NEXT:   S_ENDPGM 0
+  bb.0:
+    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr8, $sgpr9, $sgpr10, $sgpr11, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+
+
+    $sgpr1 = S_MOV_B32 $exec_lo
+    $sgpr2 = S_MOV_B32 $sgpr1
+
+  bb.1:
+    successors: %bb.1(0x40000000), %bb.2(0x40000000)
+    liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+
+    $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
+    $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
+    $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
+    $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
+    V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
+    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+    V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+    $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
+    S_CBRANCH_EXECNZ %bb.1, implicit $exec
+
+  bb.2:
+    liveins: $sgpr1
+
+    $exec_lo = S_MOV_B32 killed $sgpr1
+    S_ENDPGM 0
+...
+
+# Resetting the saved mask can re-enable lanes from earlier trips.
+---
+name:            waterfall_saved_mask_reset
+tracksRegLiveness: true
+body:             |
+  ; CHECK-LABEL: name: waterfall_saved_mask_reset
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
+  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr8, $sgpr9, $sgpr10, $sgpr11, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   S_WAIT_LOADCNT_DSCNT .Loadcnt_0_Dscnt_0
+  ; CHECK-NEXT:   S_WAIT_EXPCNT 0
+  ; CHECK-NEXT:   S_WAIT_SAMPLECNT 0
+  ; CHECK-NEXT:   S_WAIT_BVHCNT 0
+  ; CHECK-NEXT:   S_WAIT_KMCNT 0
+  ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
+  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
+  ; CHECK-NEXT:   $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
+  ; CHECK-NEXT:   $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
+  ; CHECK-NEXT:   $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
+  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
+  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
+  ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
+  ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   liveins: $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $exec_lo = S_MOV_B32 killed $sgpr1
+  ; CHECK-NEXT:   S_ENDPGM 0
+  bb.0:
+    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr8, $sgpr9, $sgpr10, $sgpr11, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+
+
+    $sgpr1 = S_MOV_B32 $exec_lo
+    $sgpr2 = S_MOV_B32 $sgpr1
+
+  bb.1:
+    successors: %bb.1(0x40000000), %bb.2(0x40000000)
+    liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+
+    $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
+    $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
+    $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
+    $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
+    V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
+    V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+    $sgpr2 = S_MOV_B32 $sgpr1
+    $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
+    S_CBRANCH_EXECNZ %bb.1, implicit $exec
+
+  bb.2:
+    liveins: $sgpr1
+
+    $exec_lo = S_MOV_B32 killed $sgpr1
+    S_ENDPGM 0
+...
+
+# A load after the mask update can execute on the same lanes again.
+---
+name:            load_after_mask_update
+tracksRegLiveness: true
+body:             |
+  ; CHECK-LABEL: name: load_after_mask_update
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
+  ; CHECK-NEXT:   liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr8, $sgpr9, $sgpr10, $sgpr11, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   S_WAIT_LOADCNT_DSCNT .Loadcnt_0_Dscnt_0
+  ; CHECK-NEXT:   S_WAIT_EXPCNT 0
+  ; CHECK-NEXT:   S_WAIT_SAMPLECNT 0
+  ; CHECK-NEXT:   S_WAIT_BVHCNT 0
+  ; CHECK-NEXT:   S_WAIT_KMCNT 0
+  ; CHECK-NEXT:   $sgpr1 = S_MOV_B32 $exec_lo
+  ; CHECK-NEXT:   $sgpr2 = S_MOV_B32 $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT:   liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
+  ; CHECK-NEXT:   $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
+  ; CHECK-NEXT:   $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
+  ; CHECK-NEXT:   $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
+  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+  ; CHECK-NEXT:   $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
+  ; CHECK-NEXT:   S_WAIT_LOADCNT 0
+  ; CHECK-NEXT:   $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+  ; CHECK-NEXT:   S_CBRANCH_EXECNZ %bb.1, implicit $exec
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   liveins: $sgpr1
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $exec_lo = S_MOV_B32 killed $sgpr1
+  ; CHECK-NEXT:   S_ENDPGM 0
+  bb.0:
+    liveins: $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr8, $sgpr9, $sgpr10, $sgpr11, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+
+
+    $sgpr1 = S_MOV_B32 $exec_lo
+    $sgpr2 = S_MOV_B32 $sgpr1
+
+  bb.1:
+    successors: %bb.1(0x40000000), %bb.2(0x40000000)
+    liveins: $sgpr1, $sgpr2, $vgpr0, $vgpr1, $vgpr2, $vgpr3, $vgpr4, $vgpr6, $vgpr7, $vgpr9, $sgpr12, $sgpr13, $sgpr14, $sgpr15, $sgpr16, $sgpr17, $sgpr18, $sgpr19
+
+    $sgpr4 = V_READFIRSTLANE_B32 $vgpr0, implicit $exec
+    $sgpr5 = V_READFIRSTLANE_B32 $vgpr1, implicit $exec
+    $sgpr6 = V_READFIRSTLANE_B32 $vgpr2, implicit $exec
+    $sgpr7 = V_READFIRSTLANE_B32 $vgpr3, implicit $exec
+    V_CMPX_EQ_U64_nosdst_e32 $sgpr4_sgpr5, $vgpr0_vgpr1, implicit-def $exec, implicit $exec
+    V_CMPX_EQ_U64_nosdst_e32 $sgpr6_sgpr7, $vgpr2_vgpr3, implicit-def $exec, implicit $exec
+    $sgpr2 = S_ANDN2_WREXEC_B32 killed $sgpr2, implicit-def $exec, implicit-def $scc, implicit $exec
+    $vgpr5 = BUFFER_LOAD_DWORD_VBUFFER_OFFEN $vgpr4, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr_null, 0, 0, 0, implicit $exec
+    S_CBRANCH_EXECNZ %bb.1, implicit $exec
+
+  bb.2:
+    liveins: $sgpr1
+
+    $exec_lo = S_MOV_B32 killed $sgpr1
     S_ENDPGM 0
 ...
